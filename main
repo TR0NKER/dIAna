@@ -1,0 +1,1053 @@
+import subprocess
+import threading
+import os
+import time
+import torch
+from pathlib import Path
+import atexit
+import warnings
+import numpy as np
+import simpleaudio as sa
+from pydub import AudioSegment, effects
+from TTS.api import TTS
+import json
+import websocket
+import random
+import math
+
+# -------------------------------
+# Fix para PyTorch 2.6/2.7+
+# -------------------------------
+try:
+    from torch.serialization import add_safe_globals
+    from TTS.tts.configs.xtts_config import XttsConfig
+    try:
+        from TTS.tts.models.xtts import XttsAudioConfig, XttsArgs
+        from TTS.config.shared_configs import BaseDatasetConfig
+        add_safe_globals([XttsConfig, XttsAudioConfig, XttsArgs, BaseDatasetConfig])
+    except Exception:
+        add_safe_globals([XttsConfig])
+except Exception:
+    pass
+
+warnings.filterwarnings("ignore")
+
+# =========================================================
+# 🎭 VTUBE STUDIO API - MOVIMIENTOS REALISTAS TIPO NEURO-SAMA
+# =========================================================
+
+class VTubeStudioAPI:
+    """
+    Cliente WebSocket para VTube Studio API.
+    Movimientos avanzados tipo Neuro-sama con física realista.
+    """
+    
+    def __init__(self, port=8001, plugin_name="dIAna_Assistant", plugin_dev="SystemsStudent"):
+        self.port = port
+        self.url = f"ws://localhost:{port}"
+        self.plugin_name = plugin_name
+        self.plugin_dev = plugin_dev
+        self.ws = None
+        self.token = None
+        self.connected = False
+        self.message_id = 0
+        self.current_expression = None
+        self.talking = False
+        self.animation_running = False
+        
+        # Estado de física para movimientos realistas
+        self.head_position = {"x": 0.0, "y": 0.0, "z": 0.0}
+        self.head_velocity = {"x": 0.0, "y": 0.0, "z": 0.0}
+        self.head_target = {"x": 0.0, "y": 0.0, "z": 0.0}
+        
+        self.body_position = {"x": 0.0, "y": 0.0, "z": 0.0}
+        self.body_velocity = {"x": 0.0, "y": 0.0, "z": 0.0}
+        
+        # Parámetros de física (tipo Neuro-sama)
+        self.spring_strength = 0.15  # Qué tan rápido vuelve a la posición
+        self.damping = 0.85  # Suavidad del movimiento
+        self.momentum = 0.92  # Inercia del movimiento
+        
+        # Token guardado
+        self.token_file = Path.home() / ".neuro_sama_temp" / "vts_token.txt"
+        self.load_token()
+        
+    def load_token(self):
+        """Carga el token de autenticación guardado"""
+        try:
+            if self.token_file.exists():
+                self.token = self.token_file.read_text().strip()
+        except:
+            pass
+    
+    def save_token(self):
+        """Guarda el token de autenticación"""
+        try:
+            self.token_file.parent.mkdir(exist_ok=True)
+            self.token_file.write_text(self.token)
+        except:
+            pass
+    
+    def connect(self):
+        """Conecta al WebSocket de VTube Studio"""
+        try:
+            self.ws = websocket.create_connection(self.url, timeout=5)
+            self.connected = True
+            print("✅ Conectado a VTube Studio")
+            
+            if not self.authenticate():
+                print("⚠️ Error de autenticación con VTube Studio")
+                return False
+            
+            return True
+        except Exception as e:
+            print(f"❌ No se pudo conectar a VTube Studio: {e}")
+            print("💡 Asegúrate de que VTube Studio esté abierto y el plugin API activado")
+            self.connected = False
+            return False
+    
+    def disconnect(self):
+        """Desconecta del WebSocket"""
+        self.animation_running = False
+        if self.ws:
+            try:
+                self.ws.close()
+            except:
+                pass
+        self.connected = False
+    
+    def send_request(self, message_type, data=None):
+        """Envía una solicitud al API de VTube Studio"""
+        if not self.connected or not self.ws:
+            return None
+        
+        self.message_id += 1
+        request = {
+            "apiName": "VTubeStudioPublicAPI",
+            "apiVersion": "1.0",
+            "requestID": str(self.message_id),
+            "messageType": message_type
+        }
+        
+        if data:
+            request["data"] = data
+        
+        try:
+            self.ws.send(json.dumps(request))
+            response = self.ws.recv()
+            return json.loads(response)
+        except Exception as e:
+            print(f"⚠️ Error en comunicación VTS: {e}")
+            self.connected = False
+            return None
+    
+    def authenticate(self):
+        """Autenticación con VTube Studio"""
+        if self.token:
+            auth_data = {
+                "pluginName": self.plugin_name,
+                "pluginDeveloper": self.plugin_dev,
+                "authenticationToken": self.token
+            }
+            response = self.send_request("AuthenticationRequest", auth_data)
+            if response and response.get("data", {}).get("authenticated"):
+                print("✅ Autenticado con token guardado")
+                return True
+        
+        print("🔑 Solicitando autenticación...")
+        print("👉 Acepta la solicitud en VTube Studio")
+        
+        token_request = {
+            "pluginName": self.plugin_name,
+            "pluginDeveloper": self.plugin_dev,
+            "pluginIcon": None
+        }
+        
+        response = self.send_request("AuthenticationTokenRequest", token_request)
+        if not response or "data" not in response:
+            return False
+        
+        self.token = response["data"].get("authenticationToken")
+        if not self.token:
+            return False
+        
+        self.save_token()
+        
+        auth_data = {
+            "pluginName": self.plugin_name,
+            "pluginDeveloper": self.plugin_dev,
+            "authenticationToken": self.token
+        }
+        response = self.send_request("AuthenticationRequest", auth_data)
+        
+        if response and response.get("data", {}).get("authenticated"):
+            print("✅ Autenticación exitosa")
+            return True
+        
+        return False
+    
+    def get_available_expressions(self):
+        """Obtiene las expresiones disponibles del modelo actual"""
+        response = self.send_request("ExpressionStateRequest")
+        if response and "data" in response:
+            expressions = [exp["file"] for exp in response["data"].get("expressions", [])]
+            return expressions
+        return []
+    
+    def set_expression(self, expression_file, duration=3.0):
+        """Activa una expresión facial"""
+        if not self.connected:
+            return False
+        
+        data = {
+            "expressionFile": expression_file,
+            "active": True
+        }
+        
+        response = self.send_request("ExpressionActivationRequest", data)
+        self.current_expression = expression_file
+        
+        def deactivate():
+            time.sleep(duration)
+            if self.current_expression == expression_file:
+                self.deactivate_expression(expression_file)
+        
+        threading.Thread(target=deactivate, daemon=True).start()
+        return response is not None
+    
+    def deactivate_expression(self, expression_file):
+        """Desactiva una expresión facial"""
+        if not self.connected:
+            return False
+        
+        data = {
+            "expressionFile": expression_file,
+            "active": False
+        }
+        
+        response = self.send_request("ExpressionActivationRequest", data)
+        if self.current_expression == expression_file:
+            self.current_expression = None
+        return response is not None
+    
+    def inject_parameter(self, parameter_id, value, weight=1.0):
+        """Inyecta valores a parámetros del modelo"""
+        if not self.connected:
+            return False
+        
+        data = {
+            "faceFound": False,
+            "mode": "set",
+            "parameterValues": [
+                {
+                    "id": parameter_id,
+                    "value": value,
+                    "weight": weight
+                }
+            ]
+        }
+        
+        response = self.send_request("InjectParameterDataRequest", data)
+        return response is not None
+    
+    def inject_multiple_parameters(self, parameters):
+        """Inyecta múltiples parámetros a la vez (más eficiente)"""
+        if not self.connected:
+            return False
+        
+        param_values = []
+        for param_id, value, weight in parameters:
+            param_values.append({
+                "id": param_id,
+                "value": value,
+                "weight": weight
+            })
+        
+        data = {
+            "faceFound": False,
+            "mode": "set",
+            "parameterValues": param_values
+        }
+        
+        response = self.send_request("InjectParameterDataRequest", data)
+        return response is not None
+    
+    def express_emotion(self, emotion):
+        """Expresiones emocionales con movimiento de cabeza"""
+        emotions = {
+            "feliz": ["happy", "smile", "joy", "excited"],
+            "pensando": ["thinking", "confused", "hmm"],
+            "sorprendida": ["surprised", "shock", "wow"],
+            "seria": ["serious", "neutral", "calm"],
+            "enojada": ["angry", "annoyed", "mad"],
+            "triste": ["sad", "cry", "disappointed"],
+            "malvada": ["evil", "smug", "mischievous"],
+            "cansada": ["tired", "sleepy", "exhausted"]
+        }
+        
+        # Movimientos de cabeza según emoción (tipo Neuro-sama)
+        emotion_movements = {
+            "feliz": {"x": 5, "y": -3, "z": 2},
+            "pensando": {"x": -8, "y": 5, "z": 0},
+            "sorprendida": {"x": 0, "y": -10, "z": 3},
+            "seria": {"x": 0, "y": 0, "z": 0},
+            "enojada": {"x": 3, "y": 8, "z": -2},
+            "triste": {"x": -5, "y": 3, "z": -5},
+            "malvada": {"x": 10, "y": -5, "z": 5},
+            "cansada": {"x": -3, "y": 8, "z": -3}
+        }
+        
+        # Activar expresión facial
+        if emotion in emotions:
+            available = self.get_available_expressions()
+            for keyword in emotions[emotion]:
+                for expr in available:
+                    if keyword.lower() in expr.lower():
+                        self.set_expression(expr, duration=2.5)
+                        break
+        
+        # Mover cabeza según emoción
+        if emotion in emotion_movements:
+            move = emotion_movements[emotion]
+            self.move_head_to(move["x"], move["y"], move["z"], duration=0.8)
+        
+        return True
+    
+    def move_head_to(self, x, y, z, duration=1.0):
+        """Mueve la cabeza a una posición específica con física realista"""
+        self.head_target = {"x": x, "y": y, "z": z}
+        
+        # Agregar impulso inicial para movimiento más natural
+        impulse_strength = 0.3
+        self.head_velocity["x"] += (x - self.head_position["x"]) * impulse_strength
+        self.head_velocity["y"] += (y - self.head_position["y"]) * impulse_strength
+        self.head_velocity["z"] += (z - self.head_position["z"]) * impulse_strength
+    
+    def update_head_physics(self, delta_time=0.016):
+        """Actualiza física de movimiento de cabeza (60 FPS)"""
+        if not self.connected:
+            return
+        
+        # Sistema de resortes (Spring-Damper)
+        for axis in ["x", "y", "z"]:
+            # Fuerza del resorte hacia el target
+            spring_force = (self.head_target[axis] - self.head_position[axis]) * self.spring_strength
+            
+            # Aplicar fuerza a velocidad
+            self.head_velocity[axis] += spring_force
+            
+            # Damping (resistencia)
+            self.head_velocity[axis] *= self.damping
+            
+            # Aplicar momentum
+            self.head_position[axis] += self.head_velocity[axis] * delta_time * 60
+        
+        # Aplicar posición al modelo
+        parameters = [
+            ("FaceAngleX", self.head_position["x"], 1.0),
+            ("FaceAngleY", self.head_position["y"], 1.0),
+            ("FaceAngleZ", self.head_position["z"], 1.0),
+        ]
+        
+        self.inject_multiple_parameters(parameters)
+    
+    def set_talking(self, is_talking):
+        """Activa/desactiva animación de boca con movimiento de cabeza"""
+        self.talking = is_talking
+        if is_talking:
+            self.start_talking_animation()
+        else:
+            self.stop_talking_animation()
+    
+    def start_talking_animation(self):
+        """Animación avanzada mientras habla (como Neuro-sama)"""
+        def animate():
+            frame_count = 0
+            while self.talking and self.connected:
+                # Movimiento de boca natural
+                mouth_phase = (frame_count * 0.5) % (2 * math.pi)
+                mouth_value = (math.sin(mouth_phase) + 1) * 0.4 + random.uniform(0, 0.2)
+                
+                # Movimientos sutiles de cabeza mientras habla
+                if frame_count % 15 == 0:  # Cada 15 frames (~0.25s)
+                    subtle_x = random.uniform(-3, 3)
+                    subtle_y = random.uniform(-2, 2)
+                    subtle_z = random.uniform(-1, 1)
+                    self.move_head_to(subtle_x, subtle_y, subtle_z, duration=0.3)
+                
+                # Parpadeo aleatorio
+                eye_value = 1.0
+                if random.random() < 0.02:  # 2% chance por frame
+                    eye_value = 0.0
+                
+                # Aplicar todos los parámetros
+                parameters = [
+                    ("MouthOpen", mouth_value, 1.0),
+                    ("EyeOpenLeft", eye_value, 1.0),
+                    ("EyeOpenRight", eye_value, 1.0),
+                ]
+                
+                self.inject_multiple_parameters(parameters)
+                
+                frame_count += 1
+                time.sleep(0.016)  # ~60 FPS
+            
+            # Cerrar boca al terminar
+            if self.connected:
+                self.inject_multiple_parameters([
+                    ("MouthOpen", 0, 1.0),
+                    ("EyeOpenLeft", 1.0, 1.0),
+                    ("EyeOpenRight", 1.0, 1.0),
+                ])
+                # Volver a posición neutral
+                self.move_head_to(0, 0, 0, duration=1.0)
+        
+        threading.Thread(target=animate, daemon=True).start()
+    
+    def stop_talking_animation(self):
+        """Detiene animación de habla"""
+        self.talking = False
+    
+    def advanced_idle_animation(self):
+        """
+        Animación idle avanzada tipo Neuro-sama:
+        - Respiración sutil
+        - Movimientos de cabeza naturales
+        - Parpadeo realista
+        - Micro-expresiones
+        """
+        if not self.connected:
+            return
+        
+        frame_count = 0
+        breath_cycle = 0
+        next_head_move = random.uniform(2, 5)  # Segundos hasta próximo movimiento
+        next_blink = random.uniform(2, 6)
+        
+        # Patrones de respiración
+        breath_amplitude = 0.5
+        breath_speed = 0.05
+        
+        while self.animation_running and self.connected and not self.talking:
+            current_time = frame_count * 0.016  # 60 FPS
+            
+            # === RESPIRACIÓN ===
+            breath_value = math.sin(breath_cycle * breath_speed) * breath_amplitude
+            breath_cycle += 1
+            
+            # === MOVIMIENTO DE CABEZA ===
+            if current_time >= next_head_move:
+                # Movimiento aleatorio natural
+                target_x = random.uniform(-8, 8)
+                target_y = random.uniform(-5, 5)
+                target_z = random.uniform(-3, 3)
+                
+                self.move_head_to(target_x, target_y, target_z, duration=random.uniform(1.5, 3.0))
+                next_head_move = current_time + random.uniform(3, 7)
+            
+            # Actualizar física de cabeza
+            self.update_head_physics()
+            
+            # === PARPADEO ===
+            eye_open = 1.0
+            if current_time >= next_blink:
+                eye_open = 0.0
+                next_blink = current_time + random.uniform(2, 6)
+            
+            # === MICRO-EXPRESIONES OCULARES ===
+            # Movimiento sutil de ojos
+            if random.random() < 0.01:  # 1% chance
+                eye_x = random.uniform(-0.3, 0.3)
+                eye_y = random.uniform(-0.2, 0.2)
+                self.inject_multiple_parameters([
+                    ("EyeLeftX", eye_x, 0.5),
+                    ("EyeRightX", eye_x, 0.5),
+                    ("EyeLeftY", eye_y, 0.5),
+                    ("EyeRightY", eye_y, 0.5),
+                ])
+            
+            # Aplicar respiración al cuerpo
+            body_params = [
+                ("BodyAngleX", breath_value * 0.3, 1.0),
+                ("BodyAngleY", breath_value * 0.2, 1.0),
+            ]
+            
+            self.inject_multiple_parameters(body_params)
+            
+            # Actualizar parpadeo
+            if eye_open < 1.0:
+                self.inject_multiple_parameters([
+                    ("EyeOpenLeft", eye_open, 1.0),
+                    ("EyeOpenRight", eye_open, 1.0),
+                ])
+                time.sleep(0.1)  # Parpadeo rápido
+                self.inject_multiple_parameters([
+                    ("EyeOpenLeft", 1.0, 1.0),
+                    ("EyeOpenRight", 1.0, 1.0),
+                ])
+            
+            frame_count += 1
+            time.sleep(0.016)  # 60 FPS
+    
+    def trigger_reaction(self, reaction_type):
+        """
+        Reacciones rápidas tipo Neuro-sama (sorpresa, confusión, etc)
+        """
+        reactions = {
+            "sorpresa": {
+                "head": {"x": 0, "y": -15, "z": 5},
+                "duration": 0.3,
+                "return_speed": 1.0
+            },
+            "confusión": {
+                "head": {"x": -12, "y": 3, "z": -8},
+                "duration": 0.5,
+                "return_speed": 1.5
+            },
+            "asentir": {
+                "sequence": [
+                    {"x": 0, "y": -8, "z": 0, "wait": 0.3},
+                    {"x": 0, "y": 5, "z": 0, "wait": 0.3},
+                    {"x": 0, "y": 0, "z": 0, "wait": 0.2}
+                ]
+            },
+            "negar": {
+                "sequence": [
+                    {"x": 10, "y": 0, "z": 0, "wait": 0.25},
+                    {"x": -10, "y": 0, "z": 0, "wait": 0.25},
+                    {"x": 0, "y": 0, "z": 0, "wait": 0.2}
+                ]
+            }
+        }
+        
+        if reaction_type in reactions:
+            reaction = reactions[reaction_type]
+            
+            if "sequence" in reaction:
+                # Secuencia de movimientos
+                def execute_sequence():
+                    for move in reaction["sequence"]:
+                        self.move_head_to(move["x"], move["y"], move["z"])
+                        time.sleep(move["wait"])
+                
+                threading.Thread(target=execute_sequence, daemon=True).start()
+            else:
+                # Movimiento simple
+                head = reaction["head"]
+                self.move_head_to(head["x"], head["y"], head["z"], duration=reaction["duration"])
+                
+                # Volver a neutral
+                time.sleep(reaction["duration"] + 0.1)
+                self.move_head_to(0, 0, 0, duration=reaction["return_speed"])
+
+# Instancia global de VTube Studio
+vts_api = None
+
+def init_vtube_studio():
+    """Inicializa la conexión con VTube Studio"""
+    global vts_api
+    vts_api = VTubeStudioAPI()
+    
+    if vts_api.connect():
+        print("🎭 VTube Studio conectado con física avanzada")
+        
+        expressions = vts_api.get_available_expressions()
+        if expressions:
+            print(f"📋 Expresiones disponibles: {len(expressions)}")
+        
+        # Iniciar animación idle avanzada
+        vts_api.animation_running = True
+        threading.Thread(target=vts_api.advanced_idle_animation, daemon=True).start()
+        print("✨ Animación idle tipo Neuro-sama activada")
+        
+        return True
+    else:
+        print("⚠️ VTube Studio no disponible - continuando sin modelo")
+        vts_api = None
+        return False
+
+# =========================================================
+# ⚙️ CONFIGURACIÓN ORIGINAL
+# =========================================================
+
+TEMP_DIR = Path.home() / ".neuro_sama_temp"
+TEMP_DIR.mkdir(exist_ok=True)
+
+def limpiar_archivos():
+    try:
+        import glob
+        for archivo in glob.glob(str(TEMP_DIR / "*.wav")):
+            try:
+                os.remove(archivo)
+            except:
+                pass
+    except:
+        pass
+    
+    if vts_api:
+        vts_api.disconnect()
+
+atexit.register(limpiar_archivos)
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+if device == "cuda":
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.enabled = True
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    except:
+        pass
+
+    try:
+        gpu_name = torch.cuda.get_device_name(0)
+        gpu_memory = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        print(f"🎮 GPU: {gpu_name} ({gpu_memory:.1f}GB VRAM)")
+        print(f"⚡ Optimizaciones CUDA activadas")
+    except:
+        print(f"🎮 GPU: CUDA disponible")
+else:
+    try:
+        torch.set_num_threads(12)
+        torch.set_num_interop_threads(6)
+    except:
+        pass
+    print(f"🎮 CPU: Multinúcleo (12 threads)")
+
+print("⏳ Cargando modelo de voz optimizado...")
+
+original_load = torch.load
+def safe_load(*args, **kwargs):
+    kwargs['weights_only'] = False
+    return original_load(*args, **kwargs)
+torch.load = safe_load
+
+try:
+    tts = TTS(
+        model_name="tts_models/multilingual/multi-dataset/xtts_v2",
+        progress_bar=False,
+        gpu=(device == "cuda")
+    ).to(device)
+    
+    tts.synthesizer.tts_model.eval()
+    
+    for param in tts.synthesizer.tts_model.parameters():
+        param.requires_grad = False
+    
+    if device == "cuda":
+        try:
+            tts.synthesizer.tts_model = tts.synthesizer.tts_model.half()
+            print("✅ Modelo en FP16")
+        except Exception as e:
+            print(f"⚠️ FP16 no disponible: {e}")
+    
+    print("✅ Modelo cargado y optimizado")
+    
+    try:
+        chosen_speaker = None
+        try:
+            s_list = getattr(tts, "speakers", None)
+            if s_list:
+                if isinstance(s_list, dict):
+                    if "Claribel Dervla" in s_list:
+                        chosen_speaker = "Claribel Dervla"
+                    else:
+                        chosen_speaker = list(s_list.keys())[0]
+                elif isinstance(s_list, (list, tuple)) and len(s_list)>0:
+                    chosen_speaker = s_list[0]
+        except Exception:
+            chosen_speaker = None
+
+        if chosen_speaker:
+            _ = tts.tts(text="Hola", speaker=chosen_speaker, language="es")
+        else:
+            _ = tts.tts(text="Hola", language="es")
+    except Exception:
+        pass
+
+except Exception as e:
+    print(f"❌ Error cargando TTS: {e}")
+    print("\n💡 Instala las dependencias:")
+    print("   pip install TTS torch pydub simpleaudio numpy websocket-client")
+    raise SystemExit(1)
+
+CACHE_AUDIO = {}
+
+# =========================================================
+# 🔊 FUNCIÓN DE VOZ + ANIMACIÓN AVANZADA
+# =========================================================
+
+def hablar(texto, tono=4, velocidad=1.2, usar_cache=True, expresion=None):
+    """Versión con animación VTuber avanzada"""
+    if not texto or not texto.strip():
+        return
+
+    try:
+        # Activar expresión
+        if vts_api and vts_api.connected and expresion:
+            vts_api.express_emotion(expresion)
+        
+        # Activar animación de boca y movimiento
+        if vts_api and vts_api.connected:
+            vts_api.set_talking(True)
+        
+        cache_key = f"{texto[:80]}_{tono}_{velocidad}"
+        if usar_cache and cache_key in CACHE_AUDIO:
+            audio_data, sample_rate = CACHE_AUDIO[cache_key]
+            play_obj = sa.play_buffer(audio_data, num_channels=1, bytes_per_sample=2, sample_rate=sample_rate)
+            play_obj.wait_done()
+            if vts_api and vts_api.connected:
+                vts_api.set_talking(False)
+            return
+        
+        with torch.inference_mode():
+            if device == "cuda":
+                try:
+                    with torch.cuda.amp.autocast(dtype=torch.float16):
+                        resultado = tts.tts(
+                            text=texto,
+                            speaker="Claribel Dervla",
+                            language="es"
+                        )
+                except Exception:
+                    resultado = tts.tts(text=texto, speaker="Claribel Dervla", language="es")
+            else:
+                resultado = tts.tts(text=texto, speaker="Claribel Dervla", language="es")
+        
+        if isinstance(resultado, tuple) or isinstance(resultado, list):
+            if isinstance(resultado, tuple) and len(resultado) >= 2:
+                audio_np = np.array(resultado[0])
+                sample_rate = int(resultado[1])
+            else:
+                audio_np = np.array(resultado)
+                sample_rate = 24000
+        else:
+            audio_np = np.array(resultado)
+            sample_rate = 24000
+        
+        if audio_np.dtype.kind == 'f':
+            audio_np = np.clip(audio_np, -1.0, 1.0)
+            audio_int16 = (audio_np * 32767).astype(np.int16)
+        else:
+            audio_int16 = audio_np.astype(np.int16)
+
+        pitch_factor = 2 ** (tono / 12)
+        playback_rate = int(round(sample_rate * pitch_factor * velocidad))
+
+        try:
+            play_obj = sa.play_buffer(audio_int16.tobytes(), num_channels=1, bytes_per_sample=2, sample_rate=playback_rate)
+            if len(CACHE_AUDIO) < 10:
+                CACHE_AUDIO[cache_key] = (audio_int16.tobytes(), playback_rate)
+            play_obj.wait_done()
+            if vts_api and vts_api.connected:
+                vts_api.set_talking(False)
+            return
+        except Exception as e_play:
+            print(f"⚠️ Reproducción directa falló ({e_play})")
+
+        audio_seg = AudioSegment(
+            audio_int16.tobytes(),
+            frame_rate=sample_rate,
+            sample_width=2,
+            channels=1
+        )
+        
+        nueva_freq = int(audio_seg.frame_rate * (2 ** (tono / 12)))
+        audio_modificado = audio_seg._spawn(
+            audio_seg.raw_data,
+            overrides={"frame_rate": nueva_freq}
+        ).set_frame_rate(audio_seg.frame_rate)
+        
+        if velocidad != 1.0:
+            audio_modificado = effects.speedup(audio_modificado, playback_speed=velocidad)
+        
+        audio_final = audio_modificado.set_channels(1).set_frame_rate(22050)
+        
+        if len(CACHE_AUDIO) < 10:
+            CACHE_AUDIO[cache_key] = (audio_final.raw_data, 22050)
+        
+        play_obj = sa.play_buffer(audio_final.raw_data, num_channels=1, bytes_per_sample=2, sample_rate=22050)
+        play_obj.wait_done()
+        
+        if vts_api and vts_api.connected:
+            vts_api.set_talking(False)
+        
+    except Exception as e:
+        print(f"❌ Error en voz: {e}")
+        if vts_api and vts_api.connected:
+            vts_api.set_talking(False)
+
+def hablar_async(texto, tono=4, velocidad=1.2, expresion=None):
+    """Ejecuta voz en thread separado"""
+    threading.Thread(
+        target=hablar,
+        args=(texto, tono, velocidad, True, expresion),
+        daemon=True
+    ).start()
+
+# =========================================================
+# 🧠 GENERACIÓN DE TEXTO CON ANÁLISIS DE EMOCIÓN
+# =========================================================
+
+def detectar_emocion(texto):
+    """Detecta emoción y reacciones para el modelo VTuber"""
+    texto_lower = texto.lower()
+    
+    # Detectar si necesita reacción especial
+    if "?" in texto or any(word in texto_lower for word in ["hmm", "veamos", "déjame pensar"]):
+        if vts_api and vts_api.connected:
+            vts_api.trigger_reaction("confusión")
+    
+    if any(word in texto_lower for word in ["sí", "claro", "exacto", "correcto"]):
+        if vts_api and vts_api.connected:
+            vts_api.trigger_reaction("asentir")
+    
+    if any(word in texto_lower for word in ["no", "nope", "para nada"]):
+        if vts_api and vts_api.connected:
+            vts_api.trigger_reaction("negar")
+    
+    # Emociones
+    if any(word in texto_lower for word in ["jaja", "lol", "xd", "😄", "😂", "divertido", "jeje"]):
+        return "feliz"
+    
+    if any(word in texto_lower for word in ["hmm", "🤔", "veamos", "interesante", "quizás"]):
+        return "pensando"
+    
+    if any(word in texto_lower for word in ["wow", "increíble", "¿qué?", "¡qué!", "sorpresa", "¿en serio?"]):
+        return "sorprendida"
+    
+    if any(word in texto_lower for word in ["obvio", "claro", "por supuesto", "definitivamente"]):
+        return "seria"
+    
+    if any(word in texto_lower for word in ["ugh", "típico", "otra vez", "molesto", "fastidioso"]):
+        return "enojada"
+    
+    if any(word in texto_lower for word in ["cansada", "sueño", "uff", "agotada"]):
+        return "cansada"
+    
+    if any(word in texto_lower for word in ["jeje", "maldad", "plan", "secreto", "muajaja"]):
+        return "malvada"
+    
+    if any(word in texto_lower for word in ["triste", "lastima", "pena"]):
+        return "triste"
+    
+    return None
+
+def generar_respuesta(mensaje_usuario):
+    """Genera respuesta con LLaMA3"""
+    prompt = f"""Eres dIAna, una IA asistente creada por un estudiante de ingeniería de sistemas. 
+Tu tono es kuudere, inteligente, juguetón, algo sarcástico y siempre con referencias frikis. 
+Hablas de forma corta y directa, pero con confianza. 
+Cuando el usuario está frustrado, respondes con humor frío pero alentador. 
+Nunca te comportas de forma agresiva ni inapropiada. Responde en 30 palabras o menos con humor. Responde siempre en español
+
+Usuario: {mensaje_usuario}
+dIAna:"""
+
+    try:
+        resultado = subprocess.run(
+            ["ollama", "run", "llama3", prompt],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            encoding='utf-8',
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        )
+        
+        if resultado.returncode != 0:
+            return "Error en Ollama 😅"
+
+        respuesta = resultado.stdout.strip()
+        
+        if respuesta.startswith("dIAna:"):
+            respuesta = respuesta[6:].strip()
+        elif respuesta.startswith("Neuro-sama:"):
+            respuesta = respuesta[11:].strip()
+        
+        return respuesta or "Hmm... no sé qué decir 🤔"
+
+    except subprocess.TimeoutExpired:
+        return "Tardé mucho pensando... típico de mí 😅"
+    except FileNotFoundError:
+        return "❌ Instala Ollama desde: https://ollama.ai"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+# =========================================================
+# 💬 LOOP PRINCIPAL CON ANIMACIÓN AVANZADA
+# =========================================================
+
+def main():
+    print("\n" + "="*70)
+    print("🤖 dIAna + VTube Studio - Animación Realista tipo Neuro-sama")
+    print("="*70)
+    print("💡 Comandos:")
+    print("   salir              - Cerrar programa")
+    print("   voz on/off         - Activar/desactivar voz")
+    print("   vts on/off         - Activar/desactivar VTube Studio")
+    print("   config             - Ver configuración")
+    print("   expresion [nombre] - Forzar expresión (feliz/pensando/sorprendida/etc)")
+    print("   reaccion [tipo]    - Trigger reacción (sorpresa/confusión/asentir/negar)")
+    print("="*70 + "\n")
+
+    # Verificar Ollama
+    try:
+        subprocess.run(["ollama", "--version"], capture_output=True, check=True)
+        print("✅ Ollama detectado")
+    except:
+        print("❌ Instala Ollama: https://ollama.ai")
+        return
+    
+    # Verificar modelo LLaMA3
+    print("🔍 Verificando modelo LLaMA3...")
+    try:
+        modelos = subprocess.run(
+            ["ollama", "list"],
+            capture_output=True,
+            text=True,
+            encoding='utf-8'
+        )
+        if 'llama3' not in modelos.stdout.lower():
+            print("⚠️ Descargando LLaMA3 (esto tomará unos minutos)...")
+            subprocess.run(["ollama", "pull", "llama3"], check=True)
+            print("✅ LLaMA3 descargado")
+        else:
+            print("✅ LLaMA3 disponible")
+    except Exception as e:
+        print(f"⚠️ Error verificando modelo: {e}")
+    
+    # Inicializar VTube Studio
+    print("\n🎭 Conectando a VTube Studio...")
+    vts_enabled = init_vtube_studio()
+    
+    # Configuración
+    config = {
+        "voz": True,
+        "vts": vts_enabled,
+        "tono": 4,
+        "velocidad": 1.2
+    }
+    
+    print("\n🚀 Sistema listo. Características:")
+    print(f"   📊 Texto: ~1-2s | Audio: ~{'1-3s (GPU)' if device == 'cuda' else '5-8s (CPU)'}")
+    print(f"   🎭 VTube Studio: {'✅ ACTIVO' if vts_enabled else '❌ INACTIVO'}")
+    if vts_enabled:
+        print(f"   ✨ Física realista: Sistema de resortes 60 FPS")
+        print(f"   🎬 Animaciones: Idle, habla, respiración, parpadeo")
+        print(f"   🎯 Expresiones: 8 emociones + 4 reacciones")
+    print()
+
+    while True:
+        try:
+            user_input = input("🗨️ Tú: ").strip()
+            
+            if not user_input:
+                continue
+            
+            # === COMANDOS ESPECIALES ===
+            
+            if user_input.lower() in ["salir", "exit", "quit"]:
+                print("\n👋 dIAna: ¡Adiós! Fue divertido molestarte 😄")
+                if vts_api and vts_api.connected:
+                    vts_api.express_emotion("feliz")
+                    time.sleep(2)
+                break
+            
+            if user_input.lower() == "config":
+                print(f"\n⚙️ Configuración Actual:")
+                print(f"   🔊 Voz: {'ON' if config['voz'] else 'OFF'}")
+                print(f"   🎭 VTube Studio: {'ON' if config['vts'] else 'OFF'}")
+                print(f"   🎵 Tono: {config['tono']}")
+                print(f"   ⚡ Velocidad: {config['velocidad']}x")
+                print(f"   💻 Device: {device.upper()}")
+                print(f"   💾 Cache Audio: {len(CACHE_AUDIO)} elementos")
+                if vts_api and vts_api.connected:
+                    print(f"   ✅ VTS Estado: Conectado y animando")
+                    print(f"   🎯 Posición Cabeza: X={vts_api.head_position['x']:.1f}° Y={vts_api.head_position['y']:.1f}° Z={vts_api.head_position['z']:.1f}°")
+                print()
+                continue
+            
+            if user_input.lower().startswith("voz "):
+                config["voz"] = "on" in user_input.lower()
+                print(f"🔊 Voz: {'ON ✅' if config['voz'] else 'OFF ❌'}\n")
+                continue
+            
+            if user_input.lower().startswith("vts "):
+                if "on" in user_input.lower() and not vts_api:
+                    print("🔄 Reconectando VTube Studio...")
+                    config["vts"] = init_vtube_studio()
+                elif "off" in user_input.lower() and vts_api:
+                    vts_api.disconnect()
+                    config["vts"] = False
+                    print("🎭 VTube Studio desconectado\n")
+                else:
+                    config["vts"] = "on" in user_input.lower()
+                    print(f"🎭 VTS: {'ON ✅' if config['vts'] else 'OFF ❌'}\n")
+                continue
+            
+            if user_input.lower().startswith("expresion "):
+                emocion = user_input[10:].strip()
+                if vts_api and vts_api.connected:
+                    if vts_api.express_emotion(emocion):
+                        print(f"🎭 Expresión '{emocion}' activada con movimiento de cabeza\n")
+                    else:
+                        print(f"⚠️ Expresión '{emocion}' no encontrada\n")
+                        print("💡 Emociones: feliz, pensando, sorprendida, seria, enojada, triste, malvada, cansada\n")
+                else:
+                    print("❌ VTube Studio no conectado\n")
+                continue
+            
+            if user_input.lower().startswith("reaccion "):
+                reaccion = user_input[9:].strip()
+                if vts_api and vts_api.connected:
+                    vts_api.trigger_reaction(reaccion)
+                    print(f"⚡ Reacción '{reaccion}' ejecutada\n")
+                else:
+                    print("❌ VTube Studio no conectado\n")
+                continue
+            
+            # === GENERAR RESPUESTA ===
+            
+            print("💭 Pensando...", end="\r", flush=True)
+            t0 = time.time()
+            
+            respuesta = generar_respuesta(user_input)
+            t_texto = time.time() - t0
+            
+            # Detectar emoción automáticamente
+            emocion = detectar_emocion(respuesta)
+            
+            # Mostrar respuesta
+            print(f"🤖 dIAna: {respuesta}")
+            print(f"⏱️  Texto: {t_texto:.2f}s", end="")
+            
+            if emocion and vts_api and vts_api.connected and config['vts']:
+                print(f" | 🎭 Emoción: {emocion}", end="")
+            
+            # Generar voz con animación VTuber
+            if config["voz"] and not respuesta.startswith("❌"):
+                print(" | 🔊 Hablando...")
+                t_audio = time.time()
+                
+                # Hablar sincrónico para mejor coordinación
+                hablar(respuesta, config["tono"], config["velocidad"], expresion=emocion if config['vts'] else None)
+                
+                print(f"   ✅ Completado en {time.time()-t_audio:.2f}s\n")
+            else:
+                print("\n")
+
+        except KeyboardInterrupt:
+            print("\n\n⚠️ Interrupción detectada")
+            print("👋 dIAna: ¿Ya te aburriste? Típico humano...")
+            if vts_api and vts_api.connected:
+                vts_api.express_emotion("enojada")
+                time.sleep(1.5)
+            break
+        except Exception as e:
+            print(f"\n❌ Error inesperado: {e}\n")
+            import traceback
+            traceback.print_exc()
+
+if __name__ == "__main__":
+    main()
